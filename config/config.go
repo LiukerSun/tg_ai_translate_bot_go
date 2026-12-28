@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 var (
@@ -42,11 +44,12 @@ type TelegramConfig struct {
 }
 
 type OpenAIConfig struct {
-    APIURL string
-    APIKey string
-    Model  string
-    HTTPReferer string
-    XTitle      string
+	Provider    string
+	APIURL      string
+	APIKey      string
+	Model       string
+	HTTPReferer string
+	XTitle      string
 }
 
 type RedisConfig struct {
@@ -68,6 +71,11 @@ type AdminConfig struct {
 }
 
 func InitConfig() {
+	ai, err := loadAIConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// 从环境变量读取配置
 	adminIDs := strings.Split(getEnvOrDefault("ADMIN_USER_IDS", ""), ",")
 	var adminUserIDs []int64
@@ -82,14 +90,14 @@ func InitConfig() {
 	// 从 TOML 文件读取预设配置
 	var presets PresetConfig
 	if _, err := toml.DecodeFile("config/presets.toml", &presets); err != nil {
-		log.Printf("Warning: Could not load presets.toml: %v", err)
+		log.Print("Warning: Could not load config/presets.toml")
 		// 使用默认预设
 		presets = PresetConfig{
 			Items: []PresetItem{},
 		}
 	}
 
-    Config = Configuration{
+	Config = Configuration{
 		Database: DatabaseConfig{
 			Host:     getEnvOrDefault("DB_HOST", "localhost"),
 			User:     getEnvOrDefault("DB_USER", "root"),
@@ -101,13 +109,7 @@ func InitConfig() {
 		Telegram: TelegramConfig{
 			BotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
 		},
-        OpenAI: OpenAIConfig{
-            APIURL: getEnvOrDefault("OPENROUTER_API_URL", getEnvOrDefault("OPENAI_API_URL", "https://openrouter.ai/api")),
-            APIKey: getEnvOrDefault("OPENROUTER_API_KEY", os.Getenv("OPENAI_API_KEY")),
-            Model:  getEnvOrDefault("OPENROUTER_MODEL", getEnvOrDefault("OPENAI_MODEL", "openai/gpt-4o")),
-            HTTPReferer: os.Getenv("OPENROUTER_HTTP_REFERER"),
-            XTitle:      os.Getenv("OPENROUTER_X_TITLE"),
-        },
+		OpenAI: ai,
 		Redis: RedisConfig{
 			Addr: fmt.Sprintf("%s:%s",
 				getEnvOrDefault("REDIS_HOST", "localhost"),
@@ -122,6 +124,56 @@ func InitConfig() {
 
 	// 验证必要的配置
 	validateConfig()
+}
+
+// 先确定供应商，再整组读取配置。旧版 .env 可能同时预填两组 URL 和模型。
+func loadAIConfig(getenv func(string) string) (OpenAIConfig, error) {
+	read := func(name string) string { return strings.TrimSpace(getenv(name)) }
+	provider := strings.ToLower(read("AI_PROVIDER"))
+	if provider == "" {
+		hasOpenAI := read("OPENAI_API_KEY") != ""
+		hasOpenRouter := read("OPENROUTER_API_KEY") != ""
+		switch {
+		case hasOpenAI && hasOpenRouter:
+			return OpenAIConfig{}, fmt.Errorf("both API keys are set; specify AI_PROVIDER=openai or openrouter")
+		case hasOpenAI:
+			provider = "openai"
+		case hasOpenRouter:
+			provider = "openrouter"
+		default:
+			return OpenAIConfig{}, fmt.Errorf("set OPENAI_API_KEY or OPENROUTER_API_KEY")
+		}
+	}
+
+	cfg := OpenAIConfig{Provider: provider}
+	switch provider {
+	case "openai":
+		cfg.APIURL, cfg.Model = "https://api.openai.com", "gpt-4o"
+	case "openrouter":
+		cfg.APIURL, cfg.Model = "https://openrouter.ai/api", "openai/gpt-4o"
+		cfg.HTTPReferer = read("OPENROUTER_HTTP_REFERER")
+		cfg.XTitle = read("OPENROUTER_X_TITLE")
+	default:
+		return OpenAIConfig{}, fmt.Errorf("AI_PROVIDER must be openai or openrouter")
+	}
+
+	prefix := strings.ToUpper(provider)
+	cfg.APIKey = read(prefix + "_API_KEY")
+	if cfg.APIKey == "" {
+		return OpenAIConfig{}, fmt.Errorf("%s_API_KEY is required", prefix)
+	}
+	if model := read(prefix + "_MODEL"); model != "" {
+		cfg.Model = model
+	}
+	if base := read(prefix + "_API_URL"); base != "" {
+		cfg.APIURL = strings.TrimRight(base, "/")
+	}
+	u, err := url.Parse(cfg.APIURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return OpenAIConfig{}, fmt.Errorf("%s_API_URL must be an HTTP(S) base URL without credentials, query or fragment", prefix)
+	}
+	return cfg, nil
 }
 
 func validateConfig() {
@@ -149,15 +201,6 @@ func getEnvOrDefault(key, defaultValue string) string {
 	return defaultValue
 }
 
-func getEnvAsInt64(key string, defaultVal int64) int64 {
-	if value := os.Getenv(key); value != "" {
-		if intVal, err := strconv.ParseInt(value, 10, 64); err == nil {
-			return intVal
-		}
-	}
-	return defaultVal
-}
-
 func InitDB() {
 	dbConfig := Config.Database
 	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s sslmode=%s",
@@ -165,26 +208,29 @@ func InitDB() {
 
 	var db *gorm.DB
 	var err error
-	
+
 	// 增加重试机制 (最多重试 5 次，每次间隔 5 秒)
 	for i := 0; i < 5; i++ {
-		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		// 驱动错误与 SQL 可能包含连接配置或用户数据，统一在调用方记录操作结果。
+		db, err = gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 		if err == nil {
 			break
 		}
-		log.Printf("连接数据库失败，5秒后重试 (%d/5): %v", i+1, err)
-		time.Sleep(5 * time.Second)
+		if i < 4 {
+			log.Printf("连接数据库失败，5秒后重试 (%d/5)", i+1)
+			time.Sleep(5 * time.Second)
+		}
 	}
 
 	if err != nil {
-		log.Fatal("无法连接到数据库，请检查配置：", err)
+		log.Fatal("无法连接到数据库，请检查配置")
 	}
 	DB = db
 }
 
-func InitAdminUser() {
+func InitAdminUser() error {
 	if len(Config.Admin.AdminUserIDs) == 0 {
-		log.Fatal("ADMIN_USER_IDS not set")
+		return fmt.Errorf("ADMIN_USER_IDS not set")
 	}
 
 	// 遍历所有管理员ID
@@ -193,33 +239,22 @@ func InitAdminUser() {
 		var adminUser models.WhitelistUser
 		result := DB.Where("user_id = ?", adminID).First(&adminUser)
 
-		if result.Error != nil {
-			if result.Error == gorm.ErrRecordNotFound {
-				// 如果管理员不存在，则添加
-				log.Printf("Adding admin user: %d", adminID)
-				if err := models.AddUserToWhitelist(DB, adminID, true); err != nil {
-					log.Printf("Warning: Failed to add admin user %d: %v", adminID, err)
-					continue
-				}
-				log.Printf("Successfully added admin user: %d", adminID)
-			} else {
-				// 其他数据库错误
-				log.Printf("Database error while checking admin user %d: %v", adminID, result.Error)
-				continue
+		switch {
+		case result.Error == gorm.ErrRecordNotFound:
+			if err := models.AddUserToWhitelist(DB, adminID, true); err != nil {
+				return fmt.Errorf("failed to add admin user")
 			}
-		} else if !adminUser.IsAdmin {
+		case result.Error != nil:
+			return fmt.Errorf("database error while checking admin user")
+		case !adminUser.IsAdmin:
 			// 如果用户存在但不是管理员，更新为管理员
-			log.Printf("Updating user %d to admin", adminID)
 			if err := DB.Model(&adminUser).Updates(map[string]interface{}{
 				"is_admin":   true,
 				"expired_at": time.Now().AddDate(100, 0, 0),
 			}).Error; err != nil {
-				log.Printf("Warning: Failed to update user %d to admin: %v", adminID, err)
-				continue
+				return fmt.Errorf("failed to update user to admin")
 			}
-			log.Printf("Successfully updated user %d to admin", adminID)
-		} else {
-			log.Printf("Admin user %d already exists", adminID)
 		}
 	}
+	return nil
 }

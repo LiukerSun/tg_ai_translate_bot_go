@@ -1,6 +1,9 @@
-# 敏感信息
+# Local configuration and runtime files
 .env
+.env.*
 *.env
 !.env.example
-
-# 其他忽略项... 
+logs/
+*.log
+/tg-bot-go
+/tg-bot-go.exe
