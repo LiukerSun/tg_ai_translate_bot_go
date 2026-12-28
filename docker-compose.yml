@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   tg-bot:
     build:
@@ -10,7 +8,8 @@ services:
     # 移除强制依赖，允许用户指向外部数据库
     # 如果使用本地定义的数据库，建议保留以确保启动顺序，但不再锁定状态
     depends_on:
-      - tg_go_redis
+      tg_go_redis:
+        condition: service_healthy
     env_file:
       - .env
     volumes:
@@ -23,14 +22,12 @@ services:
     image: postgres:14-alpine
     container_name: tg_go_postgres
     restart: always
-    env_file:
-      - .env
     environment:
       POSTGRES_DB: ${DB_NAME}
       POSTGRES_USER: ${DB_USER}
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$DB_USER -d $$DB_NAME"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5

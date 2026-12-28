@@ -1,0 +1,9 @@
+.git
+.github
+.env
+.env.*
+*.env
+**/logs
+*.log
+*.exe
+tg-bot-go

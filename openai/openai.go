@@ -2,13 +2,16 @@ package openai
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"tg-bot-go/config"
 	"time"
+
+	"tg-bot-go/config"
 )
 
 type ChatMessage struct {
@@ -25,94 +28,88 @@ type OpenAIChatResponse struct {
 	Choices []struct {
 		Message ChatMessage `json:"message"`
 	} `json:"choices"`
-}
-
-type OpenAIErrorResponse struct {
-	Error struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-	} `json:"error"`
+	Error *json.RawMessage `json:"error"`
 }
 
 var httpClient = &http.Client{
 	Timeout: 60 * time.Second,
+	// 禁止重定向将对话内容转发至未配置的地址。
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// GetOpenAIResponse gets a response from OpenAI based on the provided messages history
 func GetOpenAIResponse(messages []ChatMessage) (string, error) {
-	apiURL := fmt.Sprintf("%s/v1/chat/completions", config.Config.OpenAI.APIURL)
-	apiKey := config.Config.OpenAI.APIKey
-	model := config.Config.OpenAI.Model
+	return GetOpenAIResponseContext(context.Background(), messages)
+}
 
-	if strings.TrimSpace(apiKey) == "" {
-		return "", fmt.Errorf("openai api key not set")
+func chatEndpoint(base string) string {
+	base = strings.TrimRight(base, "/")
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
 	}
-	if strings.TrimSpace(model) == "" {
-		return "", fmt.Errorf("openai model not set")
+	return strings.TrimSuffix(base, "/v1") + "/v1/chat/completions"
+}
+
+// GetOpenAIResponseContext 允许清空会话或切换预设时取消正在进行的请求。
+func GetOpenAIResponseContext(ctx context.Context, messages []ChatMessage) (string, error) {
+	cfg := config.Config.OpenAI
+	if strings.TrimSpace(cfg.APIKey) == "" || strings.TrimSpace(cfg.Model) == "" || strings.TrimSpace(cfg.APIURL) == "" {
+		return "", errors.New("AI configuration is incomplete")
 	}
 
-	// 构建请求体
-	requestBody, err := json.Marshal(OpenAIChatRequest{
-		Model:    model,
-		Messages: messages,
-	})
+	body, err := json.Marshal(OpenAIChatRequest{Model: cfg.Model, Messages: messages})
 	if err != nil {
-		return "", err
+		return "", errors.New("AI request encoding failed")
 	}
-
-	req, err := http.NewRequest("POST", apiURL, bytes.NewBuffer(requestBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatEndpoint(cfg.APIURL), bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", errors.New("invalid AI request URL")
 	}
-
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", apiKey))
-	if ref := config.Config.OpenAI.HTTPReferer; ref != "" {
-		req.Header.Set("HTTP-Referer", ref)
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	if cfg.HTTPReferer != "" {
+		req.Header.Set("HTTP-Referer", cfg.HTTPReferer)
 	}
-	if title := config.Config.OpenAI.XTitle; title != "" {
-		req.Header.Set("X-Title", title)
+	if cfg.XTitle != "" {
+		req.Header.Set("X-Title", cfg.XTitle)
 	}
 
+	// 原始传输错误可能含 URL，上游错误正文可能回显密钥或用户输入。
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", requestError(ctx, err)
 	}
 	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		bodyText := strings.TrimSpace(string(bodyBytes))
-		if len(bodyText) > 2000 {
-			bodyText = bodyText[:2000]
-		}
-		return "", fmt.Errorf("openai api error: status %d: %s", resp.StatusCode, bodyText)
+		return "", fmt.Errorf("AI request failed: HTTP %d", resp.StatusCode)
 	}
 
-	var openAIResp OpenAIChatResponse
-	if err := json.Unmarshal(bodyBytes, &openAIResp); err != nil {
-		return "", err
+	const maxResponseBytes = 4 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return "", requestError(ctx, err)
 	}
-
-	if len(openAIResp.Choices) > 0 {
-		return openAIResp.Choices[0].Message.Content, nil
+	if len(data) > maxResponseBytes {
+		return "", errors.New("AI response too large")
 	}
-
-	var openAIError OpenAIErrorResponse
-	if err := json.Unmarshal(bodyBytes, &openAIError); err == nil && openAIError.Error.Message != "" {
-		return "", fmt.Errorf(openaiErrorMessage(openAIError))
+	var result OpenAIChatResponse
+	if err := json.Unmarshal(data, &result); err != nil {
+		return "", errors.New("invalid AI response JSON")
 	}
-
-	return "", fmt.Errorf("no response from OpenAI")
+	if result.Error != nil {
+		return "", errors.New("AI provider returned an error")
+	}
+	if len(result.Choices) == 0 || strings.TrimSpace(result.Choices[0].Message.Content) == "" {
+		return "", errors.New("empty AI response")
+	}
+	return result.Choices[0].Message.Content, nil
 }
 
-func openaiErrorMessage(openAIError OpenAIErrorResponse) string {
-	if openAIError.Error.Type != "" {
-		return fmt.Sprintf("%s: %s", openAIError.Error.Type, openAIError.Error.Message)
+func requestError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return openAIError.Error.Message
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return errors.New("AI transport error")
 }

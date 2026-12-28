@@ -1,7 +1,7 @@
 package models
 
 import (
-	"fmt"
+	"errors"
 	"time"
 
 	"gorm.io/gorm"
@@ -15,30 +15,40 @@ type WhitelistUser struct {
 }
 
 // 自动迁移
-func MigrateWhitelist(db *gorm.DB) {
-	db.AutoMigrate(&WhitelistUser{})
+func MigrateWhitelist(db *gorm.DB) error {
+	return db.AutoMigrate(&WhitelistUser{})
 }
 
-// 添加新用户到白名单
+// AddUserToWhitelist 默认授予普通用户一天使用权，管理员不受有效期限制。
 func AddUserToWhitelist(db *gorm.DB, userID int64, isAdmin bool) error {
-	expiredAt := time.Now().Add(24 * time.Hour)
-	if isAdmin {
-		expiredAt = time.Now().AddDate(100, 0, 0)
+	if !isAdmin {
+		return AddUserForDuration(db, userID, 24*time.Hour)
 	}
-
 	return db.Create(&WhitelistUser{
 		UserID:    userID,
-		IsAdmin:   isAdmin,
-		ExpiredAt: expiredAt,
+		IsAdmin:   true,
+		ExpiredAt: time.Now().AddDate(100, 0, 0),
 	}).Error
 }
 
-// 添加删除用户函数
+var errInvalidDuration = errors.New("有效期必须大于零")
+
+// AddUserForDuration 使用命令指定的有效期创建普通用户。
+func AddUserForDuration(db *gorm.DB, userID int64, duration time.Duration) error {
+	if duration <= 0 {
+		return errInvalidDuration
+	}
+	return db.Create(&WhitelistUser{
+		UserID:    userID,
+		ExpiredAt: time.Now().Add(duration),
+	}).Error
+}
+
+// DeleteUserFromWhitelist 只允许删除普通用户。
 func DeleteUserFromWhitelist(db *gorm.DB, userID int64) error {
-	// 不允许删除管理员
 	result := db.Where("user_id = ? AND is_admin = ?", userID, false).Delete(&WhitelistUser{})
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("用户不存在或是管理员")
+	if result.Error == nil && result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
 	}
 	return result.Error
 }
@@ -47,7 +57,7 @@ func DeleteUserFromWhitelist(db *gorm.DB, userID int64) error {
 func IsUserValid(db *gorm.DB, userID int64) (bool, error) {
 	var user WhitelistUser
 	if err := db.Where("user_id = ?", userID).First(&user).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, nil
 		}
 		return false, err
@@ -62,23 +72,19 @@ func IsUserValid(db *gorm.DB, userID int64) (bool, error) {
 	return time.Now().Before(user.ExpiredAt), nil
 }
 
-// 更新用户有效期
+// ExtendUserExpiry 用一条 PostgreSQL 更新语句续期，避免多位管理员同时操作时覆盖彼此的结果。
 func ExtendUserExpiry(db *gorm.DB, userID int64, duration time.Duration) error {
-	var user WhitelistUser
-	if err := db.Where("user_id = ? AND is_admin = ?", userID, false).First(&user).Error; err != nil {
-		return fmt.Errorf("用户不存在")
+	if duration <= 0 {
+		return errInvalidDuration
 	}
-
-	// 如果已过期，从当前时间开始计算
-	var newExpiry time.Time
-	if time.Now().After(user.ExpiredAt) {
-		newExpiry = time.Now().Add(duration)
-	} else {
-		// 如果未过期，在原有时间基础上追加
-		newExpiry = user.ExpiredAt.Add(duration)
+	// 已过期的从当前时间开始，未过期的从原到期时间开始。按秒计算，保持每天 24 小时。
+	result := db.Model(&WhitelistUser{}).
+		Where("user_id = ? AND is_admin = ?", userID, false).
+		Update("expired_at", gorm.Expr("GREATEST(expired_at, ?) + ? * INTERVAL '1 second'", time.Now(), duration.Seconds()))
+	if result.Error == nil && result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
 	}
-
-	return db.Model(&user).Update("expired_at", newExpiry).Error
+	return result.Error
 }
 
 // 获取用户有效期信息

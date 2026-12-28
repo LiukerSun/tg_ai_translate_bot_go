@@ -1,134 +1,94 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"strings"
-	"tg-bot-go/config"
-	"tg-bot-go/logger"
 	"time"
 
+	"tg-bot-go/config"
+	"tg-bot-go/logger"
+
+	"github.com/go-redis/redis/v8"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
-// handleCommand 处理通用命令
+const helpText = "用 /start 选择翻译模式，再发送文字。/clear 清空历史和预设，/expiry 查询有效期，/id 查看聊天 ID。"
+const aboutText = "支持多语言翻译和连续对话的 AI 助手。"
+
+func commandOf(text string) string {
+	if !strings.HasPrefix(text, "/") {
+		return ""
+	}
+	return strings.Fields(text)[0]
+}
+
+func lookupPreset(command string) (config.PresetItem, bool) {
+	if command != "" {
+		for _, item := range config.Config.Presets.Items {
+			if item.Command == command {
+				return item, true
+			}
+		}
+	}
+	return config.PresetItem{}, false
+}
+
+func (h *Handler) sendMenu(chatID int64, text string) {
+	var buttons [][]tgbotapi.InlineKeyboardButton
+	for _, item := range config.Config.Presets.Items {
+		buttons = append(buttons, tgbotapi.NewInlineKeyboardRow(tgbotapi.NewInlineKeyboardButtonData(item.Button, item.Command)))
+	}
+	buttons = append(buttons, tgbotapi.NewInlineKeyboardRow(
+		tgbotapi.NewInlineKeyboardButtonData("帮助", "/help"),
+		tgbotapi.NewInlineKeyboardButtonData("关于", "/about"),
+	))
+	msg := tgbotapi.NewMessage(chatID, text)
+	msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(buttons...)
+	h.sendMessage(msg)
+}
+
 func (h *Handler) handleCommand(update tgbotapi.Update) {
 	chatID := update.Message.Chat.ID
-	text := update.Message.Text
-
-	// 获取命令部分（第一个空格前的内容）
-	command := strings.Fields(text)[0]
-
+	command := commandOf(update.Message.Text)
 	switch command {
-	case "/start", "/help", "/about":
-		var responseText string
-		switch command {
-		case "/start":
-			responseText = "欢迎使用tg-bot-go！请选择一个选项："
-		case "/help":
-			responseText = "这里是帮助信息..."
-		case "/about":
-			responseText = "关于我们..."
-		}
-
-		msg := tgbotapi.NewMessage(chatID, responseText)
-
-		if command == "/start" {
-			// 创建 Inline Keyboard
-			var buttons [][]tgbotapi.InlineKeyboardButton
-			for _, item := range config.Config.Presets.Items {
-				button := tgbotapi.NewInlineKeyboardButtonData(item.Button, item.Command)
-				buttons = append(buttons, []tgbotapi.InlineKeyboardButton{button})
-			}
-
-			// 添加帮助和关于按钮
-			helpAboutRow := []tgbotapi.InlineKeyboardButton{
-				tgbotapi.NewInlineKeyboardButtonData("帮助", "/help"),
-				tgbotapi.NewInlineKeyboardButtonData("关于", "/about"),
-			}
-			buttons = append(buttons, helpAboutRow)
-
-			inlineMsg := tgbotapi.NewMessage(chatID, responseText)
-			inlineMsg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(buttons...)
-			h.Bot.Send(inlineMsg)
-
-			// 添加底部键盘
-			clearKeyboard := tgbotapi.NewReplyKeyboard(
-				tgbotapi.NewKeyboardButtonRow(
-					tgbotapi.NewKeyboardButton("/clear"),
-				),
-			)
-			clearKeyboard.ResizeKeyboard = true
-			return
-		}
-
-		h.Bot.Send(msg)
-
+	case "/start":
+		h.sendMenu(chatID, "请选择翻译模式。使用 /clear 清空对话并重新选择。")
+	case "/help":
+		h.sendText(chatID, helpText)
+	case "/about":
+		h.sendText(chatID, aboutText)
 	case "/clear":
-		// 清空对话上下文和预设
-		contextKey := fmt.Sprintf("user:%d:context", chatID)
-		presetKey := fmt.Sprintf("user:%d:preset", chatID)
-
-		if err := h.Redis.Del(ctx, contextKey, presetKey).Err(); err != nil {
-			logger.LogRuntime(fmt.Sprintf("Failed to delete Redis context and preset: %v", err))
-			msg := tgbotapi.NewMessage(chatID, "清空上下文失败，请稍后再试。")
-			h.Bot.Send(msg)
+		if err := h.Redis.Del(context.Background(), contextKey(chatID), presetKey(chatID)).Err(); err != nil {
+			logger.LogRuntime("Redis conversation reset failed")
+			h.sendText(chatID, "清空上下文失败，请稍后再试。")
 			return
 		}
-
-		msg := tgbotapi.NewMessage(chatID, "已清空所有对话上下文和预设。")
-		var buttons [][]tgbotapi.InlineKeyboardButton
-		for _, item := range config.Config.Presets.Items {
-			button := tgbotapi.NewInlineKeyboardButtonData(item.Button, item.Command)
-			buttons = append(buttons, []tgbotapi.InlineKeyboardButton{button})
-		}
-		helpAboutRow := []tgbotapi.InlineKeyboardButton{
-			tgbotapi.NewInlineKeyboardButtonData("帮助", "/help"),
-			tgbotapi.NewInlineKeyboardButtonData("关于", "/about"),
-		}
-		buttons = append(buttons, helpAboutRow)
-		msg.ReplyMarkup = tgbotapi.NewInlineKeyboardMarkup(buttons...)
-		h.Bot.Send(msg)
-
+		h.sendMenu(chatID, "已清空所有对话上下文和预设。")
 	case "/expiry":
 		h.handleExpiryCommand(update)
-
 	case "/id":
-		msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("您的用户ID是：%d", chatID))
-		h.Bot.Send(msg)
-
+		h.sendText(chatID, fmt.Sprintf("当前聊天 ID 是：%d", chatID))
 	case "/adduser", "/deleteuser", "/extend", "/checkuser":
 		h.handleAdminCommand(update)
-
 	default:
-		// 处理预设命令
-		for _, item := range config.Config.Presets.Items {
-			if command == item.Command {
-				h.handlePresetCommand(update, item)
-				return
-			}
+		if preset, ok := lookupPreset(command); ok && h.checkAccess(chatID) {
+			h.applyPreset(chatID, preset)
 		}
 	}
 }
 
-// handlePresetCommand 处理预设命令
-func (h *Handler) handlePresetCommand(update tgbotapi.Update, preset config.PresetItem) {
-	chatID := update.Message.Chat.ID
-
-	// 保存用户选择的预设
-	presetKey := fmt.Sprintf("user:%d:preset", chatID)
-	if err := h.Redis.Set(ctx, presetKey, preset.Content, 24*time.Hour).Err(); err != nil {
-		logger.LogRuntime(fmt.Sprintf("Failed to save preset: %v", err))
-		msg := tgbotapi.NewMessage(chatID, "设置预设失败，请稍后再试。")
-		h.Bot.Send(msg)
+func (h *Handler) applyPreset(chatID int64, preset config.PresetItem) {
+	ctx := context.Background()
+	_, err := h.Redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Set(ctx, presetKey(chatID), preset.Content, 24*time.Hour)
+		pipe.Del(ctx, contextKey(chatID))
+		return nil
+	})
+	if err != nil {
+		logger.LogRuntime("Redis preset change failed")
+		h.sendText(chatID, "设置预设失败，请稍后再试。")
 		return
 	}
-
-	// 清空对话上下文
-	contextKey := fmt.Sprintf("user:%d:context", chatID)
-	if err := h.Redis.Del(ctx, contextKey).Err(); err != nil {
-		logger.LogRuntime(fmt.Sprintf("Failed to delete context: %v", err))
-	}
-
-	msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("已切换到%s，您可以开始对话了。", preset.Button))
-	h.Bot.Send(msg)
+	h.sendText(chatID, fmt.Sprintf("已切换到%s，您可以开始对话了。", preset.Button))
 }

@@ -1,38 +1,46 @@
 package logger
 
 import (
+	"context"
 	"io"
 	"log"
 	"os"
-	"path/filepath"
+
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var (
-	combinedLog *log.Logger
-)
-
-func init() {
-	// 创建日志目录
-	if err := os.MkdirAll("logs", os.ModePerm); err != nil {
-		log.Fatalf("无法创建日志目录：%v", err)
+// Configure is called once at startup. Tests and library imports never open files.
+func Configure() {
+	file := &lumberjack.Logger{
+		Filename:   "logs/combined.log",
+		MaxSize:    10, // MiB
+		MaxAge:     7,  // days for rotated files
+		MaxBackups: 5,
+		Compress:   true,
 	}
-
-	// 初始化综合日志
-	combinedLogFile, err := os.OpenFile(filepath.Join("logs", "combined.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0666)
-	if err != nil {
-		log.Fatalf("无法创建综合日志文件：%v", err)
-	}
-	combinedLog = log.New(io.MultiWriter(os.Stdout, combinedLogFile), "", log.Ldate|log.Ltime|log.Lshortfile)
+	log.SetOutput(io.MultiWriter(os.Stdout, file))
 }
 
+// LogRuntime accepts operational events only. Never pass payloads, IDs or raw errors.
 func LogRuntime(message string) {
-	combinedLog.Printf("RUNTIME: %s", message)
+	log.Printf("RUNTIME: %s", message)
 }
 
-func LogAPI(message string) {
-	combinedLog.Printf("API: %s", message)
-}
+// The clients' default error logs can include request URLs, tokens and payloads.
+type TelegramLogger struct{}
 
-func LogUserMessage(userID int64, message string) {
-	combinedLog.Printf("USER %d: %s", userID, message)
+func (TelegramLogger) Println(args ...interface{}) {
+	// The polling loop reports an error followed by a retry notice.
+	if len(args) > 0 {
+		if _, ok := args[0].(error); ok {
+			LogRuntime("Telegram polling failed; retrying")
+		}
+	}
+}
+func (TelegramLogger) Printf(string, ...interface{}) {}
+
+type RedisLogger struct{}
+
+func (RedisLogger) Printf(context.Context, string, ...interface{}) {
+	LogRuntime("Redis client warning")
 }
